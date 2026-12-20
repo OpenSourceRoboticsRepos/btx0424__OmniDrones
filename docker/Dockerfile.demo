@@ -1,0 +1,62 @@
+# OmniDrones (RA-L 2024) replication image: Isaac Sim 4.1.0 + OmniDrones main.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t osrr/btx0424__omnidrones:demo .
+# Run the demo (throughput on Track at 1024/2048/4096 envs, ~8 min, then PPO training on Hover,
+# default 50M frames, ~8 min; TRAIN_FRAMES=125000000 is the paper's budget, ~17 min, on an RTX
+# 3080 Laptop GPU; needs an RTX GPU with Vulkan; add -v <out>:/out -e OUT_DIR=/out to keep logs):
+#   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all osrr/btx0424__omnidrones:demo
+# Throughput only:
+#   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all -e TRAIN_FRAMES=0 \
+#       osrr/btx0424__omnidrones:demo
+# Train any task / algorithm by hand:
+#   docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=all osrr/btx0424__omnidrones:demo \
+#       bash -c 'cd scripts && /isaac-sim/python.sh train.py task=Track algo=ppo headless=true \
+#       wandb.mode=offline total_frames=20_000_000'
+#
+# The base image pulls anonymously from NGC; running it means accepting the NVIDIA Omniverse
+# EULA (ACCEPT_EULA=Y below).
+FROM nvcr.io/nvidia/isaac-sim:4.1.0
+
+ENV ACCEPT_EULA=Y \
+    PRIVACY_CONSENT=Y \
+    OMNI_KIT_ACCEPT_EULA=YES \
+    PYTHONUNBUFFERED=1
+
+# Isaac Sim 4.1.0 bundles torch 2.2.2+cu118 (omni.isaac.ml_archive). torchrl/tensordict are
+# installed without dependencies so pip does not replace that torch.
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir \
+        hydra-core==1.3.2 omegaconf==2.3.0 wandb==0.17.9 plotly==5.22.0 \
+        einops==0.8.0 pandas==2.0.3 moviepy==1.0.3 av==12.3.0 setproctitle==1.3.3 \
+        cloudpickle==3.0.0 tqdm \
+    && /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps \
+        tensordict==0.3.2 torchrl==0.3.1
+
+# OmniDrones imports Isaac Lab (omni.isaac.lab) in envs/single/pinball.py and forest.py, which are
+# imported by omni_drones.envs for every task. Isaac Lab v1.1.0 is the release for Isaac Sim 4.1.0;
+# only its core extension is needed (--no-build-isolation: a fresh setuptools cannot run
+# `develop` against Isaac Sim's Python).
+ARG ISAACLAB_VERSION=v1.1.0
+RUN mkdir -p /opt/IsaacLab \
+    && curl -fsSL "https://github.com/isaac-sim/IsaacLab/archive/refs/tags/${ISAACLAB_VERSION}.tar.gz" \
+       | tar -xz -C /opt/IsaacLab --strip-components=1 \
+    && /isaac-sim/python.sh -m pip install --no-cache-dir \
+        wheel==0.43.0 toml==0.10.2 prettytable==3.3.0 hidapi gymnasium==0.29.0 trimesh "pyglet<2" \
+    && /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps --no-build-isolation \
+        -e /opt/IsaacLab/source/extensions/omni.isaac.lab
+
+# Documented workaround (docs/source/troubleshooting.md): OmniDrones' ArticulationView overrides
+# get_world_poses() without the `usd` argument that Isaac Sim 4.1.0's XFormPrimView passes.
+RUN sed -i 's/self.get_world_poses(usd=usd)/self.get_world_poses()/' \
+        /isaac-sim/exts/omni.isaac.core/omni/isaac/core/prims/xform_prim_view.py \
+    && grep -q 'default_orientations = self.get_world_poses()' \
+        /isaac-sim/exts/omni.isaac.core/omni/isaac/core/prims/xform_prim_view.py
+
+WORKDIR /workspace/OmniDrones
+COPY . /workspace/OmniDrones
+RUN /isaac-sim/python.sh -m pip install --no-cache-dir --no-deps -e . \
+    && chmod +x docker/demo/run_demo.sh
+
+# The base image starts the Isaac Sim streaming app as ENTRYPOINT; clear it.
+ENTRYPOINT []
+CMD ["/workspace/OmniDrones/docker/demo/run_demo.sh"]
